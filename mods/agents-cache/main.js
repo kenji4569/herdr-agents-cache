@@ -1,8 +1,8 @@
-// agents-cache: Herdr's agents list, plus a prompt-cache expiry warning for Claude Code agents.
+// agents-cache: Herdr's agents list, plus a prompt-cache expiry warning for Claude Code and Codex agents.
 // https://github.com/kenji4569/herdr-agents-cache
 //
 // Based on the `agents` mod (0.1.18) shipped with herdr-app (https://github.com/herdrdev/herdr-app),
-// Apache License 2.0. Changes: the CACHE block, tokens(), isClaude(), poll(), cacheState(), cacheColor(), cacheBadge() and their
+// Apache License 2.0. Changes: the CACHE block, tokens(), isCached(), poll(), cacheState(), cacheColor(), cacheBadge() and their
 // use in the rows (elapsed time + context tokens, highlight before the cache expires); track() marks status
 // changes first seen at mount as `unseen`. The rest is unchanged.
 // Unofficial; not affiliated with Herdr.
@@ -12,19 +12,21 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, appHome, checking } from "herdr";
 
-// Prompt-cache expiry warning for Claude Code agents (agents-cache clone).
+// Prompt-cache expiry warning for Claude Code and Codex agents (agents-cache clone).
 // cache.py reads each agent's transcript: when it last called the API, its context size and cache TTL.
 const CACHE = {
   poll: 60000, // how often to re-read transcripts (ms)
   lead: 10 * 60000, // highlight this long before a 1h cache expires
   leadBig: 15 * 60000, // ...and this long for a big context (re-caching it costs the most)
   lead5m: 2 * 60000, // for a 5m cache
+  lead30m: 5 * 60000, // for a 30m cache (Codex)
   small: 30000, // below this many tokens: re-caching is cheap, a soft highlight only
   big: 150000, // at or above: strong, pulsing highlight
 };
 const tokens = (n) => (n >= 999500 ? `${(n / 1e6).toFixed(1)}M` : n < 1000 ? `${n}` : `${Math.round(n / 1000)}k`);
-// A local Claude Code agent: the ones whose transcripts cache.py can read.
-const isClaude = (a) => (a.app === "claude-code" || a.program?.key === "claude") && !a.address.includes("/");
+// A local Claude Code or Codex agent: the ones whose transcripts cache.py can read.
+const isCached = (a) =>
+  (a.app === "claude-code" || a.app === "codex" || ["claude", "codex"].includes(a.program?.key)) && !a.address.includes("/");
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -123,14 +125,14 @@ export default class Agents extends View {
     cx.timer.every(CACHE.poll, (cx) => this.poll(cx));
   }
 
-  // Re-reads the transcripts of local Claude Code agents that aren't working.
+  // Re-reads the transcripts of local Claude Code and Codex agents that aren't working.
   poll(cx) {
     // Hidden (or behind other windows): every 5 minutes, so the list is right when it shows again.
     const now = Date.now();
     if (this.polling || (window()?.visible === false && now - (this.lastPoll ?? 0) < 5 * 60000)) return;
     this.lastPoll = now;
     const addrs = agents()
-      .filter((a) => isClaude(a) && a.status !== "working")
+      .filter((a) => isCached(a) && a.status !== "working")
       .map((a) => a.address);
     if (!addrs.length) return;
     this.polling = true;
@@ -149,16 +151,16 @@ export default class Agents extends View {
     });
   }
 
-  // Where an agent's prompt cache stands, or null (working, not Claude, not read yet).
+  // Where an agent's prompt cache stands, or null (working, not Claude Code or Codex, not read yet).
   // The last API call is the transcript's. A status change after the poll started stands in for it
   // until the next poll (a turn that just ended); an older one doesn't (a denied prompt calls no API).
   cacheState(a, now) {
     const info = this.cache?.[a.address];
-    if (!info || a.status === "working" || !isClaude(a)) return null;
+    if (!info || a.status === "working" || !isCached(a)) return null;
     const c = this.changed[a.address];
     const at = c && !c.unseen && c.at > info.polledAt ? Math.max(info.at, c.at) : info.at;
     const ttl = info.ttl ?? 3600000;
-    const lead = ttl < 3600000 ? CACHE.lead5m : info.ctx >= CACHE.big ? CACHE.leadBig : CACHE.lead;
+    const lead = ttl <= 300000 ? CACHE.lead5m : ttl < 3600000 ? CACHE.lead30m : info.ctx >= CACHE.big ? CACHE.leadBig : CACHE.lead;
     const left = ttl - (now - at);
     const level = info.compacted ? "compacted" : left <= 0 ? "expired" : left > lead ? "fresh" : info.ctx < CACHE.small ? "soft" : info.ctx >= CACHE.big ? "strong" : "warn";
     return { at, left, ttl, ctx: info.ctx, level };
