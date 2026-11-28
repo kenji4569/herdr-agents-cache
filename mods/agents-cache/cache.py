@@ -13,6 +13,7 @@ Addresses that aren't one of these (or fail) are left out. Nothing is written.
 import glob
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -22,9 +23,10 @@ from datetime import datetime
 HOME = os.path.expanduser("~")
 HC = shutil.which("hc") or os.path.join(HOME, ".local/bin/hc")
 TAIL = 1 << 20  # read at most the last 1 MiB of a transcript
-# Codex sets no cache lifetime, so OpenAI's default applies: at least 30 minutes on current models
-# (refreshed by each read). Older models kept it for about as long in practice.
+# Codex sets no cache lifetime, so OpenAI's default applies: at least 30 minutes on GPT-5.6 and later
+# (refreshed by each cache read). Older models may keep it only 5-10 minutes (in_memory), so assume 5.
 CODEX_TTL = 30 * 60000
+CODEX_TTL_OLD = 5 * 60000
 
 
 def terminal(addr):
@@ -50,25 +52,76 @@ def claude_transcript(t):
     return max(files, key=os.path.getmtime) if files else None
 
 
+def codex_db():
+    """The newest ~/.codex/state_<n>.sqlite."""
+    dbs = glob.glob(os.path.join(HOME, ".codex/state_*.sqlite"))
+    num = lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0)
+    return max(dbs, key=num) if dbs else None
+
+
 def codex_rollout(t):
-    cwd = (t.get("foreground") or {}).get("cwd") or t.get("cwd")
-    when = t.get("status_ms") or 0
-    if not cwd:
-        return None
-    db = sqlite3.connect(f"file:{os.path.join(HOME, '.codex/state_5.sqlite')}?mode=ro", uri=True, timeout=2)
+    """The rollout of the terminal's Codex thread: a top-level interactive thread in its folder,
+    the one updated nearest the terminal's last status change (or the newest)."""
+    fg = t.get("foreground") or {}
+    cwd = fg.get("cwd") or t.get("cwd")
+    when = t.get("status_ms")
+    path = codex_db()
+    if not cwd or not path:
+        raise LookupError("no cwd" if not cwd else "no ~/.codex/state_*.sqlite")
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
     try:
-        row = db.execute(
-            "SELECT rollout_path FROM threads WHERE cwd = ? AND archived = 0 AND agent_path IS NULL"
-            " AND attached_thread_parent_id IS NULL ORDER BY abs(coalesce(updated_at_ms, updated_at * 1000) - ?) LIMIT 1",
-            (cwd, when),
-        ).fetchone()
+        cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+        missing = {"rollout_path", "cwd", "updated_at"} - cols
+        if missing:
+            raise LookupError(f"{os.path.basename(path)}: threads has no {', '.join(sorted(missing))}")
+        where = []
+        if "archived" in cols:
+            where.append("archived = 0")
+        for c in ("agent_path", "attached_thread_parent_id"):
+            if c in cols:
+                where.append(f"{c} IS NULL")
+        if "originator" in cols:
+            where.append("coalesce(originator, '') != 'codex_exec'")
+        if "source" in cols:
+            where.append("source NOT IN ('exec', 'mcp') AND source NOT LIKE '{%'")  # '{"subagent": ...}'
+        upd = "coalesce(updated_at_ms, updated_at * 1000)" if "updated_at_ms" in cols else "updated_at * 1000"
+        rows = db.execute(
+            f"SELECT cwd, rollout_path, {upd} FROM threads" + (" WHERE " + " AND ".join(where) if where else "")
+        ).fetchall()
     finally:
         db.close()
-    return row[0] if row else None
+    real = os.path.realpath(cwd)
+    rows = [r for r in rows if r[0] == cwd or os.path.realpath(r[0]) == real]
+    if not rows:
+        return None
+    pick = min(rows, key=lambda r: abs((r[2] or 0) - when)) if when else max(rows, key=lambda r: r[2] or 0)
+    return pick[1]
+
+
+def codex_ttl(model):
+    """30m for GPT-5.6 and later (and names without a version), 5m for older models."""
+    m = re.match(r"gpt-(\d+)(?:\.(\d+))?", model or "")
+    if not m:
+        return CODEX_TTL
+    major, minor = int(m.group(1)), int(m.group(2) or 0)
+    return CODEX_TTL if (major, minor) >= (5, 6) else CODEX_TTL_OLD
 
 
 def codex_usage(path):
+    found = None
     for raw in reversed(tail_lines(path)):
+        if found:
+            # The model of that turn decides the TTL: the newest turn_context before it.
+            if b'"turn_context"' not in raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            if d.get("type") == "turn_context":
+                found["ttl"] = codex_ttl((d.get("payload") or {}).get("model"))
+                return found
+            continue
         if b'"token_count"' not in raw and b'"compacted"' not in raw:
             continue
         try:
@@ -83,11 +136,13 @@ def codex_usage(path):
         p = d.get("payload") or {}
         if d.get("type") != "event_msg" or p.get("type") != "token_count":
             continue
-        u = (p.get("info") or {}).get("last_token_usage") or {}
+        u = ((p.get("info") or {}).get("last_token_usage")) or {}
         ctx = u.get("input_tokens") or 0  # includes cached_input_tokens
         if ctx:
-            return {"at": at, "ctx": ctx, "ttl": CODEX_TTL}
-    return None
+            found = {"at": at, "ctx": ctx}
+    if found:
+        found["ttl"] = CODEX_TTL  # no turn_context in reach
+    return found
 
 
 def ms(d):
@@ -153,7 +208,8 @@ def main():
         try:
             t = terminal(addr)
             app = (t.get("status") or {}).get("app")
-            if app == "codex":
+            prog = os.path.basename(((t.get("foreground") or {}).get("argv") or [""])[0])
+            if app == "codex" or (not app and prog == "codex"):
                 path = codex_rollout(t)
                 info = codex_usage(path) if path else None
             else:
@@ -161,7 +217,8 @@ def main():
                 info = last_usage(path) if path else None
             if info:
                 result[addr] = info
-        except Exception:
+        except Exception as e:
+            print(f"cache.py: {addr}: {type(e).__name__}: {e}", file=sys.stderr)
             continue
     print(json.dumps(result))
 

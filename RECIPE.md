@@ -69,14 +69,19 @@ for a big one.
   `ttl` comes from the newest main-thread usage that wrote cache, scanning on back: 3600000 when
   `cache_creation.ephemeral_1h_input_tokens > 0`, 300000 when only `ephemeral_5m`; 3600000 when
   none is in reach.
-  Codex: `foreground.cwd` and `status_ms` → `~/.codex/state_5.sqlite` opened `mode=ro`,
-  `threads` with that `cwd`, `archived = 0`, `agent_path` and `attached_thread_parent_id` null,
-  ordered by `abs(updated_at_ms - status_ms)` → its `rollout_path` → last 1 MiB backwards, first
-  match wins: a `type: "compacted"` line → `{at, ctx: 0, ttl: 1800000, compacted: true}`; an
-  `event_msg` `token_count` with `info.last_token_usage.input_tokens > 0` (it includes the cached
-  ones) → `{at, ctx, ttl: 1800000}`. The token_count right after a compaction has input 0 and is
-  passed over. The TTL is OpenAI's default minimum lifetime: Codex sends no `prompt_cache_options`.
-  Prints `{address: info}`; failures are left out.
+  Codex (`status.app === "codex"`, or no app and `foreground.argv[0]` is `codex`): the newest
+  `~/.codex/state_*.sqlite`, opened `mode=ro`; `PRAGMA table_info(threads)` decides the filters
+  (`rollout_path`, `cwd`, `updated_at` required). Threads with `archived = 0`, `agent_path` and
+  `attached_thread_parent_id` null, `originator` not `codex_exec`, `source` not `exec`/`mcp`/a
+  `{"subagent"…}` object, and `cwd` equal to `foreground.cwd` (or the same `realpath`); the one with
+  `updated_at_ms` nearest `status_ms` (the newest when there's none) → its `rollout_path` → last
+  1 MiB backwards, first match wins: a `type: "compacted"` line → `{at, ctx: 0, ttl: 1800000,
+  compacted: true}`; an `event_msg` `token_count` with `info.last_token_usage.input_tokens > 0` (it
+  includes the cached ones) → `{at, ctx, ttl}`, `ttl` from the model of the newest `turn_context`
+  before it: 1800000 for `gpt-5.6` and later (or no version in the name), 300000 for older. The
+  token_count right after a compaction has input 0 and is passed over. Codex sends no
+  `prompt_cache_options`, so these are OpenAI's defaults.
+  Prints `{address: info}`; failures are left out, with the reason on stderr.
 - `mod.json`: `{"place": "none", "title": "Agents"}`. The layout's agents block points at it.
 
 **Watch out:**
@@ -96,6 +101,8 @@ for a big one.
   stamped, and every row would read `<1m`.
 - Codex terminals carry no session id: match the thread by folder and the status time, not just the
   newest thread in the folder (a second Codex there would steal it).
+  Leave out `codex exec` and sub-agent threads: every client goes through Codex's daemon, so
+  `source` alone doesn't tell the TUI apart (it reads `vscode`); `originator` does.
 - Context size is tokens, not a percentage: the transcript's model id doesn't tell 200k from 1M.
 - A renamed folder needs the `cache.py` path in `poll` changed.
 

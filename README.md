@@ -29,9 +29,11 @@ the details. Working agents, other agents and agents on remote machines keep the
 
 - **Claude Code**: the TTL is read from the transcript (`ephemeral_1h` vs `ephemeral_5m` cache
   writes).
-- **Codex**: 30 minutes. Codex doesn't set a cache lifetime, so OpenAI's default applies, which is
-  [at least 30 minutes](https://developers.openai.com/api/docs/guides/prompt-caching) on current
-  models, refreshed by each request. OpenAI may keep it longer, so "expired" means "may be gone".
+- **Codex**: 30 minutes on GPT-5.6 and later, 5 minutes on older models. Codex doesn't set a cache
+  lifetime, so OpenAI's default applies: [at least 30 minutes](https://developers.openai.com/api/docs/guides/prompt-caching)
+  on current models, extended by each cache read; on older ones it can be as short as 5–10 minutes
+  of inactivity. The model comes from the session. OpenAI may keep a cache longer, so "expired"
+  means "may be gone".
 
 Everything else is Herdr's `agents` mod as shipped: sorting, pins, sub-agents, the narrow rail.
 
@@ -64,9 +66,10 @@ for local Claude Code and Codex agents that aren't working. For each agent the s
 - Claude Code: reads `~/.claude/sessions/<pid>.json` for the session id, then the last 1 MiB of
   `~/.claude/projects/*/<session id>.jsonl`, and takes the newest main-thread assistant `usage`,
   or a newer `compact_boundary`.
-- Codex: looks up, read-only, the top-level thread in `~/.codex/state_5.sqlite` with the terminal's
-  folder that was updated nearest the terminal's last status change, then reads the last 1 MiB of
-  its rollout file and takes the newest `token_count`, or a newer `compacted`.
+- Codex: looks up, read-only, the top-level interactive thread (not `codex exec`, not a
+  sub-agent) in the newest `~/.codex/state_*.sqlite` with the terminal's folder that was updated
+  nearest the terminal's last status change, then reads the last 1 MiB of its rollout file and
+  takes the newest `token_count` (and that turn's model), or a newer `compacted`.
 
 Only timestamps, token counts and the TTL leave the script. **No network access**, no writes
 outside the mod's own storage, no tokens spent.
@@ -82,8 +85,10 @@ token thresholds.
   has a 200k or a 1M window.
 - The time comes from the transcript, so it's as fresh as the last poll (the last status change is
   used when it's newer, unless it was only noticed when the mod started).
-- Codex: two Codex terminals in the same folder can be mixed up (the one whose last status change
-  is nearest wins). The 30-minute TTL is OpenAI's default, not read from the session.
+- Codex: two Codex sessions in the same folder can be mixed up (the one whose last status change
+  is nearest wins), and after `/new` the old thread can show until the next turn. The TTL is
+  OpenAI's default for the model, not read from the session. Run `python3 -I cache.py <address>` to
+  see why a row shows nothing (reasons go to stderr).
 - If you rename the mod folder, change the `mods/agents-cache/cache.py` path in `main.js`.
 - It doesn't receive updates of Herdr's `agents` mod.
 
