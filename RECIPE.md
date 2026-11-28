@@ -1,0 +1,99 @@
+# Agents (cache)
+
+Herdr's agents list in the sidebar, where each Claude Code agent's row also shows how long since
+its last API call and how many tokens its context holds, and turns into a colored pill shortly
+before its prompt cache expires: grey for a small context, yellow for a medium one, red and pulsing
+for a big one.
+
+![Agents (cache)](preview.png)
+
+**What you see:**
+
+- The shipped `agents` mod, unchanged: "Agents" header with the sort button, groups (priority
+  sections or spaces), rows with program icon, name, optional `· detail`, time, status mark;
+  pinned rows; sub-agent trees; the narrow rail with numbers.
+- At the right of a Claude Code row, before the status mark, at text size 11:
+  - fresh: `12m 75k`, time and tokens in `theme().dim`, tokens at opacity 0.8, gap 4.
+  - about to expire: a pill, height 18, px 5, rounded 5, gap 4, `font_semibold`: elapsed time,
+    then tokens in normal weight at opacity 0.8. Color by level: soft `theme().muted` (pill bg +
+    `14` alpha), warn `theme().ansi3` (fallback `theme().done`, bg + `26`), strong
+    `theme().blocked` (bg + `26`, `.loop("opacity", {from: 0.55, to: 1, period: 1400})`).
+    The row, when not focused, gets the color + `14` as background (warn and strong only).
+  - expired: the time at opacity 0.6 with `line_through`, then the tokens, both dim.
+  - compacted: only the time since the compact, dim.
+- Tokens read `850`, `75k`, `1.2M` (`1.0M` from 999.5k). Time reads `<1m`, `12m`, `2h`, `3d`.
+- Rail: warn and strong rows get the color + `26` as background.
+- Tooltip on the time: `Last API call 52m ago · cache expires in 8m (TTL 60m) · context 113k`;
+  expired `… · cache expired (TTL 60m) · …`; compacted `Compacted 5m ago · no API call since (context 0)`.
+
+**How it behaves:**
+
+- working: the spinner, the time since the status changed, no cache info (each request refreshes
+  the cache).
+- blocked, done, idle: cache info as above; the clock runs in all three.
+- Level: `left = ttl - (now - at)`; `lead` is 10 min for a 1h TTL (15 min when context ≥ 150k),
+  2 min for a 5m TTL. `left ≤ 0` expired; `left > lead` fresh; else soft (< 30k), strong (≥ 150k),
+  warn (between).
+- `at` is the transcript's last API call. A status change stamped after that poll started also
+  counts (the later of the two), so a turn that just ended doesn't flash a stale warning before the
+  next poll; an older one doesn't, since a denied prompt or a failed turn changes status without an
+  API call. A change stamped in the first 10 s after `init()` (a start, or the layout switched back)
+  happened unseen: it's stored with `unseen: true` and never counts.
+- Switching the layout away and back: rows keep the transcript's time, not `<1m`.
+- Hovering a row shows the pin button in place of the time, as shipped.
+- Non-Claude agents and remote agents (address with `/`) show the shipped time, also when Claude
+  quit and another program took over the terminal.
+- A failed or timed-out `cache.py` run keeps the previous values.
+
+**Built from:**
+
+- `mods/agents-cache/main.js`: a `mod.clone` of the shipped `agents` mod (0.1.18) plus the
+  `CACHE` constants, `poll(cx)`, `cacheState(a, now)`, `cacheColor(t, level)`,
+  `cacheBadge(t, a, c, now, fallbackAt)`. Imports `exec`, `appHome`, `checking`, `window` from
+  `herdr`. Uses the shipped `mods/workspace-chrome/*.svg` icons, as the original does.
+- `poll`: `cx.timer.every(60000)`; skipped while a poll runs, and while `window()?.visible` is
+  false unless 5 min passed. Picks `agents()` with `app === "claude-code"` (or program key
+  `claude`), local, not working. Runs
+  `exec("python3", ["-I", appHome() + "/mods/agents-cache/cache.py", ...addresses], {timeout: 20000})`,
+  ignores the run when `code !== 0`, else stores each address's JSON plus `polledAt` (the poll's
+  start) in `this.cache`, then `cx.notify()`. `cacheState` re-checks the agent is local Claude.
+- `mods/agents-cache/cache.py`: per address, `hc get <addr> --json` → `foreground.pid` →
+  `~/.claude/sessions/<pid>.json` → `sessionId` → `glob ~/.claude/projects/*/<sessionId>.jsonl`
+  (newest) → reads the last 1 MiB backwards, skipping sidechain lines and lines without a
+  `timestamp`. First match wins:
+  - `type: "system"`, `subtype: "compact_boundary"` → `{at, ctx: 0, ttl: 3600000, compacted: true}`.
+  - `type: "assistant"`, model not `<synthetic>`, `usage` with
+    `ctx = input_tokens + cache_read_input_tokens + cache_creation_input_tokens > 0` →
+    `{at: timestamp ms, ctx, ttl}`.
+  `ttl` comes from the newest main-thread usage that wrote cache, scanning on back: 3600000 when
+  `cache_creation.ephemeral_1h_input_tokens > 0`, 300000 when only `ephemeral_5m`; 3600000 when
+  none is in reach. Prints `{address: info}`; failures are left out.
+- `mod.json`: `{"place": "none", "title": "Agents"}`. The layout's agents block points at it.
+
+**Watch out:**
+
+- `init()` runs during `herdr-app check`: return before polling when `checking()`.
+- Don't stop polling only because `window()?.visible` is false: it reads false while the window
+  is behind others, and the list then never fills.
+- Skip `compact_boundary` detection by string alone: assistant text can contain that word. Parse
+  the line and test `type`/`subtype`, and still check it for `usage`.
+- Find the transcript by globbing the session id; don't rebuild the project folder name from cwd.
+- The shipped `changed` times live in the mod's localStorage (`data/<mod>/store.json`); a clone
+  starts empty unless that file is copied.
+- Take the TTL from the newest cache write, not the newest line: a turn that only reads the cache
+  has no `ephemeral_*` tokens and would read as 1h on a 5m session.
+- Don't let a status stamp outlive the next poll: a status change isn't always an API call.
+- Don't trust a status stamp made right after the mod mounts: while it wasn't shown nothing was
+  stamped, and every row would read `<1m`.
+- Context size is tokens, not a percentage: the transcript's model id doesn't tell 200k from 1M.
+- A renamed folder needs the `cache.py` path in `poll` changed.
+
+**Done when:**
+
+- `herdr-app check mods/agents-cache` passes.
+- `python3 -I mods/agents-cache/cache.py <claude terminal addresses>` prints `at`, `ctx`, `ttl` per
+  address, and `compacted: true` for a session compacted with no turn since.
+- With the layout pointed at it, an idle Claude agent over an hour old shows a struck-through time
+  and its tokens; a compacted one shows the time only.
+- Temporarily setting `CACHE.lead` to 59 min turns a recent idle agent's time into a colored pill
+  with its tokens, and the row tints.
